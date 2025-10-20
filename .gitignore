@@ -4,6 +4,7 @@
 !**/.env.example
 !**/.env.template
 
+
 # ===== 2) 가상환경/툴링 =====
 .venv/
 venv/
@@ -38,6 +39,9 @@ outputs/
 storage/
 checkpoints/
 hf-cache/
+/models/*
+! /models/.gitkeep
+/.hf_cache/
 # 필요시 보존용 placeholder 허용
 !outputs/.gitkeep
 !storage/.gitkeep

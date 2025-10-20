@@ -1,5 +1,28 @@
 # pages/logo_pages/04_generate.py
-# TITLE: 🔮 Step 4/4. Generate — 결과 확인 (대표 선택/ZIP/콜라주 제거, 저장/다운로드만)
+# =====================================================================
+# 🔮 Step 4/4. Generate — 결과 확인
+#
+# 이 모듈은 생성된 로고 이미지를 보여주고, 개별 다운로드/서버 저장,
+# 재생성(핵심 파라미터 3가지만 노출)까지 담당합니다.
+#
+# ✅ 핵심 포인트
+#  - 계정 전환 가드: 로그인 사용자가 바뀌면 이전 사용자의 세션/캐시를 정리
+#  - 결과 표시: base64 → 이미지 변환 후 그리드로 표시, 개별 다운로드/저장 버튼 제공
+#  - 재생성: 개수/Seed/텍스트-심볼 고정력(Canny/Scribble)/Guidance만 노출
+#  - 갤러리: 로그인 시 내가 저장한 로고 목록 조회/삭제
+#  - 네비게이션: 이전 단계 산출물 존재 여부에 따라 1~3단계로 이동
+#
+# 🧱 세션 키(일부)
+#  - gen_images_b64, last_job_id, last_job_data, brief_id
+#  - sketch_* / mask_text_png_b64 (재생성 시 모드 판단용)
+#  - prompt_bundle/gpt_prompt_seed/text_info (LLM 컨텍스트 전달)
+#
+# 🔌 환경 변수
+#  - LOGO_BACKEND_URL, LOGO_*_ENDPOINT 들 (업로드/리스트/삭제/생성/잡조회)
+#  - LOGO_UPLOAD_FIELD (FastAPI UploadFile 필드명)
+#  - LOGO_NAV_MODE (router|pages)
+# =====================================================================
+
 from __future__ import annotations
 
 import os, io, base64, time, json
@@ -10,9 +33,7 @@ from PIL import Image, ImageOps
 
 TITLE = "🔮 Step 4/4. Generate — 결과 확인"
 
-# =============================
-# ★ 계정 전환 가드 & 세션/캐시 리셋 (추가)
-# =============================
+# ============================= 계정 전환 가드 ===============================
 LOGO_STATE_KEYS = [
     # 공통 진행 상태
     "logo_step",
@@ -29,10 +50,9 @@ LOGO_STATE_KEYS = [
 ]
 
 def _read_current_owner() -> tuple[Optional[int], Optional[str]]:
-    """앱이 로그인 후 세션에 넣어둔 사용자 정보(user_id/username)를 읽는다."""
+    """세션에서 로그인 사용자 스냅샷(user_id/username 또는 auth_user)을 읽어옵니다."""
     uid = st.session_state.get("user_id")
     uname = st.session_state.get("username")
-    # 보조: auth_user dict 지원
     au = st.session_state.get("auth_user")
     if uid is None and isinstance(au, dict):
         uid = au.get("user_id") or au.get("id")
@@ -41,9 +61,9 @@ def _read_current_owner() -> tuple[Optional[int], Optional[str]]:
     return (uid if uid is not None else None, uname if uname else None)
 
 def _reset_logo_state_all():
+    """이 워크플로우에서 사용한 주요 세션 키를 정리하고 cache_data도 비웁니다."""
     for k in LOGO_STATE_KEYS:
         st.session_state.pop(k, None)
-    # 사용자 A의 cache_data가 B에게 보이는 것을 방지
     try:
         st.cache_data.clear()
     except Exception:
@@ -51,16 +71,17 @@ def _reset_logo_state_all():
     st.session_state["cache_bust"] = str(int(time.time() * 1000))
 
 def _ensure_session_owner_guard():
-    """현재 로그인 사용자가 바뀌었거나(계정 전환) 로그아웃/로그인으로 상태가 달라졌으면 초기화."""
-    cur_owner = _read_current_owner()          # (uid, uname) — 둘 다 None이면 '비로그인'
-    prev_owner = st.session_state.get("_logo_session_owner")  # 직전 소유자 스냅샷
+    """
+    현재 로그인 사용자 스냅샷과 직전 스냅샷이 다르면(계정 전환/로그아웃-로그인)
+    세션 상태를 초기화해 다른 사용자의 흔적이 보이지 않게 합니다.
+    """
+    cur_owner = _read_current_owner()                    # (uid, uname)
+    prev_owner = st.session_state.get("_logo_session_owner")
     if cur_owner != prev_owner:
         _reset_logo_state_all()
         st.session_state["_logo_session_owner"] = cur_owner
 
-# =============================
-# 환경 변수 (백엔드 경로/엔드포인트)
-# =============================
+# ============================= 환경 변수/엔드포인트 ==========================
 BACKEND_BASE       = os.environ.get("LOGO_BACKEND_URL", "http://127.0.0.1:8000")
 JOB_ENDPOINT       = os.environ.get("LOGO_JOB_ENDPOINT", "/logo/generate/{job_id}")
 GENERATE_ENDPOINT  = os.environ.get("LOGO_GENERATE_ENDPOINT", "/logo/generate")
@@ -70,7 +91,7 @@ SELECT_ENDPOINT    = os.environ.get("LOGO_SELECT_ENDPOINT", "/logo/selection")
 LOGOS_UPLOAD_ENDPOINT = os.environ.get("LOGO_UPLOAD_ENDPOINT", "/logos/upload")
 LOGOS_LIST_ENDPOINT   = os.environ.get("LOGO_LIST_ENDPOINT",   "/logos")
 LOGOS_DELETE_ENDPOINT = os.environ.get("LOGO_DELETE_ENDPOINT", "/logos/{logo_id}")
-LOGO_UPLOAD_FIELD     = os.environ.get("LOGO_UPLOAD_FIELD", "file")  # 기본: file (FastAPI UploadFile)
+LOGO_UPLOAD_FIELD     = os.environ.get("LOGO_UPLOAD_FIELD", "file")  # FastAPI UploadFile 기본 필드명
 
 NAV_MODE = os.environ.get("LOGO_NAV_MODE", "router").lower().strip()  # router | pages
 
@@ -78,15 +99,14 @@ JOB_URL    = lambda job_id: f"{BACKEND_BASE.rstrip('/')}{JOB_ENDPOINT.format(job
 GEN_URL    = f"{BACKEND_BASE.rstrip('/')}{GENERATE_ENDPOINT}"
 SELECT_URL = f"{BACKEND_BASE.rstrip('/')}{SELECT_ENDPOINT}"
 
-# Logos URL
+# Logos REST URL
 LOGOS_UPLOAD_URL = f"{BACKEND_BASE.rstrip('/')}{LOGOS_UPLOAD_ENDPOINT}"
 LOGOS_LIST_URL   = f"{BACKEND_BASE.rstrip('/')}{LOGOS_LIST_ENDPOINT}"
 LOGOS_DELETE_URL = lambda logo_id: f"{BACKEND_BASE.rstrip('/')}{LOGOS_DELETE_ENDPOINT.format(logo_id=logo_id)}"
 
-# =============================
-# 순수 유틸
-# =============================
+# ============================= 순수 유틸 =====================================
 def _clean_b64(s: str) -> str:
+    """data URL 프리픽스를 제거하고 공백을 정리합니다."""
     if not isinstance(s, str):
         return ""
     s = s.strip()
@@ -95,6 +115,7 @@ def _clean_b64(s: str) -> str:
     return "".join(s.split())
 
 def _b64_to_img(b64png: str) -> Optional[Image.Image]:
+    """base64 PNG를 PIL RGBA 이미지로 변환(실패 시 None)."""
     try:
         s = _clean_b64(b64png)
         raw = base64.b64decode(s, validate=False)
@@ -104,27 +125,29 @@ def _b64_to_img(b64png: str) -> Optional[Image.Image]:
         return None
 
 def _to_data_url(b64png: str) -> str:
+    """base64 문자열을 data URL 형태로 보장합니다."""
     s = (b64png or "").strip()
     return s if s.startswith("data:image") else f"data:image/png;base64,{s}"
 
 def _img_to_bytes(img: Image.Image, fmt: str="PNG") -> bytes:
+    """PIL 이미지를 지정 포맷의 바이트로 직렬화합니다."""
     buf = io.BytesIO(); img.save(buf, format=fmt); return buf.getvalue()
 
 def _post_json(url: str, payload: dict, timeout: int = 30):
+    """짧은 POST JSON 헬퍼."""
     import requests
     r = requests.post(url, json=payload, timeout=timeout)
     r.raise_for_status()
     return r.json()
 
 def _get_json(url: str, timeout: int = 15, params: Optional[dict]=None):
+    """짧은 GET JSON 헬퍼."""
     import requests
     r = requests.get(url, timeout=timeout, params=params)
     r.raise_for_status()
     return r.json()
 
-# -----------------------------
-# 생성/폴링 (메타 포함)
-# -----------------------------
+# ============================= 생성/폴링 =====================================
 def _start_generate(
     brief_id: int,
     sketch_b64: Optional[str],
@@ -141,6 +164,11 @@ def _start_generate(
     gpt_prompt_seed: Optional[str] = None,
     gpt_messages: Optional[List[Dict[str, str]]] = None,
 ) -> Optional[str]:
+    """
+    재생성 API 호출.
+    - 스케치/마스크 유무에 따라 기본 preprocess_mode를 추정(dual/scribble/canny).
+    - extra에 positive/negative가 포함되면 use_llm_prompt=False로 강제 전환.
+    """
     mode = force_mode or (
         "dual" if (sketch_b64 and mask_b64)
         else ("scribble" if sketch_b64 else ("canny" if mask_b64 else "canny"))
@@ -164,6 +192,7 @@ def _start_generate(
     }
 
     if extra:
+        # 사용자가 직접 프롬프트를 일부 주입했다면 LLM 사용을 끕니다.
         extra.pop("prompt", None)
         if extra.get("positive_prompt") or extra.get("negative_prompt"):
             payload["use_llm_prompt"] = False
@@ -177,6 +206,12 @@ def _start_generate(
         return None
 
 def _poll_job(job_id: str, timeout_sec: int = 300, interval_sec: float = 2.0) -> Optional[Dict[str, Any]]:
+    """
+    생성 Job 상태를 폴링합니다.
+    - status=='done' → 전체 job JSON 반환(이미지/디버그/프롬프트 포함 가능)
+    - status=='error' → 에러 메시지 표시 후 None
+    - 타임아웃/네트워크 예외에도 메시지 표시
+    """
     t0 = time.time()
     with st.spinner("이미지 생성 중…"):
         while True:
@@ -195,6 +230,7 @@ def _poll_job(job_id: str, timeout_sec: int = 300, interval_sec: float = 2.0) ->
             time.sleep(interval_sec)
 
 def _goto_step(step: int):
+    """현재 네비게이션 모드(router|pages)에 맞춰 단계 이동."""
     if NAV_MODE == "router":
         try:
             st.query_params["step"] = str(step)
@@ -217,11 +253,12 @@ def _goto_step(step: int):
                 st.experimental_set_query_params(step=str(step))
             st.rerun()
 
-# =============================
-# ▼ Logos 저장/갤러리 유틸 (로그인 필수)
-# =============================
+# ============================= 저장/갤러리 유틸 =============================
 def _login_identity() -> Optional[dict]:
-    """세션에서 user_id 또는 username을 찾아 반환. auth_user 호환."""
+    """
+    저장/조회/삭제 API 호출에 필요한 최소 식별자 추출.
+    - user_id 우선, 없으면 username 시도, 마지막으로 auth_user에서 보정.
+    """
     user_id = st.session_state.get("user_id")
     username = st.session_state.get("username")
     if user_id is not None:
@@ -241,6 +278,7 @@ def _login_identity() -> Optional[dict]:
     return None
 
 def _upload_logo_bytes(image_bytes: bytes, filename: str = "selected.png") -> Optional[dict]:
+    """이미지 바이트를 서버에 업로드(로그인 필요)."""
     ident = _login_identity()
     if not ident:
         st.error("로그인 정보가 없습니다. (user_id 또는 username 필요)")
@@ -258,6 +296,7 @@ def _upload_logo_bytes(image_bytes: bytes, filename: str = "selected.png") -> Op
         return None
 
 def _fetch_my_logos() -> List[dict]:
+    """나의 저장 목록을 조회(없으면 빈 리스트)."""
     ident = _login_identity()
     if not ident:
         return []
@@ -274,6 +313,7 @@ def _fetch_my_logos() -> List[dict]:
         return []
 
 def _delete_logo(logo_id: int) -> bool:
+    """저장된 항목을 삭제(성공 시 True)."""
     ident = _login_identity()
     if not ident:
         st.error("로그인 정보가 없습니다. (삭제 불가)")
@@ -287,21 +327,25 @@ def _delete_logo(logo_id: int) -> bool:
         st.error(f"삭제 실패: {e}")
         return False
 
-# =============================
-# UI
-# =============================
+# ============================= 메인 UI ======================================
 def render():
+    """
+    메인 렌더링:
+      - 결과 이미지 그리드 + 개별 다운로드/저장
+      - 생성에 사용된 정보(프롬프트/디버그) 토글
+      - 재생성(핵심 3 컨트롤) → 즉시 폴링/갱신
+      - 내가 저장한 로고 목록(로그인 시)
+    """
     try:
         st.set_page_config(page_title=TITLE, page_icon="🔮", layout="wide")
     except Exception:
         pass
 
-    # ★★★ 계정 전환/로그아웃/로그인 변화 감지 → 상태 초기화
+    # ★ 계정 전환/로그아웃/로그인 변화 감지 → 상태 초기화
     _ensure_session_owner_guard()
-
     st.session_state["logo_step"] = 4
 
-    # 이전 사용자 잔상이 있었다면 위 가드에서 이미 비워짐
+    # 이전 단계 결과가 없다면 적절한 단계로 유도
     if not st.session_state.get("gen_images_b64") and not st.session_state.get("last_job_id"):
         _goto_step(3 if st.session_state.get("brief_id") else 1)
         return
@@ -314,20 +358,20 @@ def render():
     job_id: Optional[str]         = st.session_state.get("last_job_id")
     brief_id: Optional[int]       = st.session_state.get("brief_id")
 
-    # Step1/2 산출물 회수 (있을 때만)
+    # Step1/2 산출물(재생성/메타 표시용)
     sketch_b64 = None
     for k in ("sketch_png_b64","sketch_final_png_b64","sketch_canvas_b64","sketch_result_b64","sketch_rgba_b64","sketch_bytes_b64"):
         if st.session_state.get(k):
             sketch_b64 = st.session_state.get(k); break
     mask_b64 = st.session_state.get("mask_text_png_b64")
 
-    # LLM 컨텍스트
+    # LLM 컨텍스트(재생성 호출에 그대로 전달)
     text_info        = st.session_state.get("text_info")
     prompt_overrides = st.session_state.get("prompt_bundle")
     gpt_prompt_seed  = st.session_state.get("gpt_prompt_seed")
     gpt_messages     = None
 
-    # 결과 없으면 폴링
+    # 결과 없으면 폴링으로 최종 수집
     if (not imgs_b64) and job_id:
         st.info("백엔드에서 생성 결과를 가져오는 중…")
         job_json = _poll_job(job_id=job_id, timeout_sec=300, interval_sec=2.0)
@@ -336,6 +380,7 @@ def render():
             st.session_state["gen_images_b64"] = imgs_b64
             st.session_state["last_job_data"]  = job_json
 
+    # 보조 메타 수집
     if imgs_b64 and job_id and not st.session_state.get("last_job_data"):
         try:
             st.session_state["last_job_data"] = _get_json(JOB_URL(job_id), timeout=10)
@@ -373,8 +418,13 @@ def render():
 
                 colb1, colb2 = st.columns(2)
                 with colb1:
-                    st.download_button("⬇️ 다운로드", data=dl_bytes, file_name=f"logo_{idx+1:02d}.png",
-                                       mime="image/png", use_container_width=True)
+                    st.download_button(
+                        "⬇️ 다운로드",
+                        data=dl_bytes,
+                        file_name=f"logo_{idx+1:02d}.png",
+                        mime="image/png",
+                        use_container_width=True
+                    )
                 with colb2:
                     st.button(
                         "💾 저장",
@@ -385,10 +435,11 @@ def render():
                     )
             idx += 1
 
-    # ===== 생성 메타 =====
+    # ===== 생성 메타/디버그 =====
     job_meta = st.session_state.get("last_job_data") or {}
     used_prompt = job_meta.get("used_prompt", {})
     debug = job_meta.get("debug", {})
+
     with st.expander("🔧 생성에 사용된 정보 (클릭하여 펼치기)", expanded=False):
         c1, c2 = st.columns([1, 1])
         with c1:
@@ -423,7 +474,7 @@ def render():
                 if b64: st.image(_to_data_url(b64), use_container_width=True)
                 else: st.write("—")
 
-    # ===== 재생성(3가지 컨트롤만 노출) =====
+    # ===== 재생성(핵심 3 컨트롤만 노출) =====
     st.markdown("---")
     st.subheader("다시 생성하기")
     st.info(f"스케치 전달 여부: {'✅' if bool(sketch_b64) else '❌'}  /  텍스트마스크: {'✅' if bool(mask_b64) else '❌'}")
@@ -442,6 +493,7 @@ def render():
     guidance = st.slider("프롬프트 충성도 (Guidance)", 1.0, 12.0, 6.5, 0.5)
 
     def _do_regen():
+        """재생성 버튼 핸들러: API 호출 → 폴링 → 화면 갱신."""
         if not brief_id:
             st.error("brief_id가 없어 재생성을 시작할 수 없습니다."); return
 
@@ -450,7 +502,7 @@ def render():
             "return_debug": True,
             "use_llm_prompt": True,
 
-            # 3가지 핵심 컨트롤만 전달
+            # 🔑 3가지 핵심 컨트롤만 전달
             "canny_cn_scale":    float(text_lock),
             "scribble_cn_scale": float(symbol_lock),
             "guidance_scale":    float(guidance),
@@ -482,7 +534,7 @@ def render():
 
     st.button("🔁 다시 생성", on_click=_do_regen, use_container_width=True)
 
-    # ===== 내가 저장한 로고 (로그인 필수) =====
+    # ===== 내가 저장한 로고(로그인 필요) =====
     st.markdown("---")
     st.subheader("📁 내가 저장한 로고")
     is_logged_in = _login_identity() is not None
@@ -512,7 +564,7 @@ def render():
                                 st.toast("삭제 완료", icon="🗑️")
                                 st.rerun()
 
-    # # 네비
+    # # 네비게이션(옵션)
     # st.markdown("---")
     # n1, n2 = st.columns(2)
     # with n1:

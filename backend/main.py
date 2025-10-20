@@ -171,19 +171,33 @@ log.info("[storage] LOGO_ROOT=%s  exists=%s", LOGO_ROOT, LOGO_ROOT.exists())
 # ============================================================
 # 로고 생성 파트 (SDXL + ControlNet Dual)
 # ============================================================
-CHECKPOINT_DIR = os.getenv("CHECKPOINT_DIR", "/home/uv-env/checkpoints").rstrip("/")
-os.environ.setdefault("HF_HOME", os.path.join(CHECKPOINT_DIR, ".cache"))
+# ============================================================
+# 로고 생성 파트 (SDXL + ControlNet Dual)
+# ============================================================
+# ▶ 새 표준: 레포 루트/ models  (환경변수 MODELS_DIR 로 오버라이드 가능)
+DEFAULT_MODELS_DIR = PROJECT_ROOT / "models"
+MODELS_DIR = Path(os.getenv("MODELS_DIR", str(DEFAULT_MODELS_DIR))).resolve()
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+
+# ▶ HF 캐시는 models 밖으로 (락/권한 이슈 예방). 필요 시 HF_HOME 로 오버라이드 가능
+os.environ.setdefault("HF_HOME", str(PROJECT_ROOT / ".hf_cache"))
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+Path(os.environ["HF_HOME"]).mkdir(parents=True, exist_ok=True)
 
-SDXL_MODEL_ID      = os.getenv("SDXL_MODEL_ID", "stabilityai/stable-diffusion-xl-base-1.0")
-VAE_MODEL_ID       = os.getenv("VAE_MODEL_ID",  "madebyollin/sdxl-vae-fp16-fix")
-CANNY_CN_ID        = os.getenv("CANNY_CN_ID",   "xinsir/controlnet-canny-sdxl-1.0")
-SCRIBBLE_CN_ID     = os.getenv("SCRIBBLE_CN_ID","xinsir/controlnet-scribble-sdxl-1.0")
+# 원격 모델 ID (변경 없음)
+SDXL_MODEL_ID      = os.getenv("SDXL_MODEL_ID",      "stabilityai/stable-diffusion-xl-base-1.0")
+VAE_MODEL_ID       = os.getenv("VAE_MODEL_ID",       "madebyollin/sdxl-vae-fp16-fix")
+CANNY_CN_ID        = os.getenv("CANNY_CN_ID",        "xinsir/controlnet-canny-sdxl-1.0")
+SCRIBBLE_CN_ID     = os.getenv("SCRIBBLE_CN_ID",     "xinsir/controlnet-scribble-sdxl-1.0")
 
-SDXL_LOCAL_DIR     = os.getenv("SDXL_LOCAL_DIR",  "sdxl/base-1.0")
-VAE_LOCAL_DIR      = os.getenv("VAE_LOCAL_DIR",   "vae/sdxl-vae-fp16-fix")
-CANNY_LOCAL_DIR    = os.getenv("CANNY_LOCAL_DIR", "controlnet/canny-sdxl-1.0")
-SCRIBBLE_LOCAL_DIR = os.getenv("SCRIBBLE_LOCAL_DIR","controlnet/scribble-sdxl-1.0")
+# 로컬 저장 디렉토리 (models/ 아래)
+SDXL_LOCAL_DIR     = MODELS_DIR / "sdxl" / "base-1.0"
+VAE_LOCAL_DIR      = MODELS_DIR / "vae" / "sdxl-vae-fp16-fix"
+CANNY_LOCAL_DIR    = MODELS_DIR / "controlnet" / "canny-sdxl-1.0"
+SCRIBBLE_LOCAL_DIR = MODELS_DIR / "controlnet" / "scribble-sdxl-1.0"
+for p in [SDXL_LOCAL_DIR, VAE_LOCAL_DIR, CANNY_LOCAL_DIR, SCRIBBLE_LOCAL_DIR]:
+    Path(p).mkdir(parents=True, exist_ok=True)
+
 
 OUT_SIZE         = 1024
 DEFAULT_STEPS    = int(os.getenv("GEN_STEPS", "32"))
@@ -212,8 +226,8 @@ SCRIBBLE_INVERT  = os.getenv("SCRIBBLE_INVERT", "false").lower() in ("1","true",
 CN_ACTIVE_THRESH = float(os.getenv("CN_ACTIVE_THRESH", "0.2"))
 USE_CPU_OFFLOAD  = os.getenv("USE_CPU_OFFLOAD", "false").lower() in ("1","true","yes")
 
-def _ensure_model(repo_id: str, subdir: str) -> str:
-    target_dir = os.path.join(CHECKPOINT_DIR, subdir)
+def _ensure_model(repo_id: str, local_dir: Path | str) -> str:
+    target_dir = str(local_dir)
     model_index = os.path.join(target_dir, "model_index.json")
     if os.path.isdir(target_dir) and os.path.exists(model_index):
         return target_dir
@@ -224,6 +238,7 @@ def _ensure_model(repo_id: str, subdir: str) -> str:
         local_dir_use_symlinks=False,
         resume_download=True,
         ignore_patterns=["*.msgpack"],
+        cache_dir=os.environ.get("HF_HOME"),
     )
     return target_dir
 
@@ -561,8 +576,8 @@ def _startup():
     Base.metadata.create_all(bind=engine)
 
     global PIPE
-    os.makedirs(CHECKPOINT_DIR, exist_ok=True)
-    os.makedirs(os.getenv("HF_HOME", os.path.join(CHECKPOINT_DIR, ".cache")), exist_ok=True)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    Path(os.environ["HF_HOME"]).mkdir(parents=True, exist_ok=True)
 
     hc = _openai_health_check()
     if not hc.get("ok"):
@@ -588,16 +603,16 @@ def health():
             "default_enabled": USE_LLM_PROMPT,
         },
         "paths": {
-            "root": CHECKPOINT_DIR,
-            "sdxl": os.path.join(CHECKPOINT_DIR, SDXL_LOCAL_DIR),
-            "vae": os.path.join(CHECKPOINT_DIR, VAE_LOCAL_DIR),
-            "controlnet_canny": os.path.join(CHECKPOINT_DIR, CANNY_LOCAL_DIR),
-            "controlnet_scribble": os.path.join(CHECKPOINT_DIR, SCRIBBLE_LOCAL_DIR),
+            "root": str(MODELS_DIR),
+            "sdxl": str(SDXL_LOCAL_DIR),
+            "vae": str(VAE_LOCAL_DIR),
+            "controlnet_canny": str(CANNY_LOCAL_DIR),
+            "controlnet_scribble": str(SCRIBBLE_LOCAL_DIR),
         },
         "controlnets": {
             "canny_loaded": CN_CANNY is not None,
             "scribble_loaded": CN_SCRIBBLE is not None,
-            "dual_ready": CN_DUAL is not None,
+            "dual_ready": bool(globals().get("CN_DUAL")),
         },
         "defaults": {
             "out_size": OUT_SIZE, "steps": DEFAULT_STEPS, "guide": DEFAULT_GUIDE,
@@ -795,9 +810,10 @@ def _generate_images_local(
 
     # 3) (선택) 디버그 저장
     try:
-        os.makedirs("/home/uv-env/outputs", exist_ok=True)
-        cond_list[0].save("/home/uv-env/outputs/_debug_dual_canny.png")
-        cond_list[1].save("/home/uv-env/outputs/_debug_dual_scribble.png")
+        debug_dir = PROJECT_ROOT / "outputs"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        cond_list[0].save(str(debug_dir / "_debug_dual_canny.png"))
+        cond_list[1].save(str(debug_dir / "_debug_dual_scribble.png"))
     except Exception:
         pass
     # ---------- 핵심 변경 끝 ----------
@@ -1446,7 +1462,6 @@ async def generate_instagram_post(
 
 app.include_router(ig_router)
 
-
 # --- cartoon ---
 import os
 os.environ.setdefault("CARTOON_PF_REF_POLICY", "content")   # none|content|style
@@ -1483,21 +1498,27 @@ app.include_router(comfy_router,    prefix="/comfy")
 app.include_router(cartoon_router,  prefix="/cartoon")
 app.include_router(files_router,    prefix="/files")
 app.include_router(ocr_router,      prefix="/ocr")
-app.include_router(story_router,   prefix="/story")
+app.include_router(story_router,    prefix="/story")
 app.include_router(prompts_router,  prefix="/prompts")
 app.include_router(caption_router,  prefix="/caption")
 
-
-COMFYUI_DIR = Path(os.getenv("COMFYUI_DIR", "/home/uv-env/poster/ComfyUI")).resolve()
+# ✅ 기본값을 프로젝트 안쪽으로 (권한 안전)
+COMFYUI_DIR = Path(os.getenv("COMFYUI_DIR", str(PROJECT_ROOT / "ComfyUI"))).resolve()
 COMFYUI_PORT = int(os.getenv("COMFYUI_PORT", "8188"))
 COMFYUI_AUTOSTART = os.getenv("COMFYUI_AUTOSTART", "false").lower() in ("1","true","yes")
 COMFYUI_AUTOSTOP  = os.getenv("COMFYUI_AUTOSTOP",  "false").lower() in ("1","true","yes")
 _COMFY_PROC = None
 
-LOG_DIR = Path("/home/uv-env/logs")
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-stdout_f = open(LOG_DIR / "comfyui.out", "ab", buffering=0)
-stderr_f = open(LOG_DIR / "comfyui.err", "ab", buffering=0)
+# ✅ 로그 경로: 환경변수 → storage/logs → /tmp/logs
+LOG_DIR = Path(os.getenv("LOG_DIR", str(STORAGE_DIR / "logs")))
+try:
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+except Exception:
+    LOG_DIR = Path("/tmp/logs")
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+stdout_path = LOG_DIR / "comfyui.out"
+stderr_path = LOG_DIR / "comfyui.err"
 
 def _spawn_comfyui():
     if not COMFYUI_DIR.exists():
@@ -1509,8 +1530,8 @@ def _spawn_comfyui():
         cwd=str(COMFYUI_DIR),
         env=os.environ.copy(),
         start_new_session=True,
-        stdout=open("/home/uv-env/logs/comfyui.out", "ab", buffering=0),
-        stderr=open("/home/uv-env/logs/comfyui.err", "ab", buffering=0),
+        stdout=open(stdout_path, "ab", buffering=0),
+        stderr=open(stderr_path, "ab", buffering=0),
     )
 
 @app.on_event("startup")
@@ -1525,7 +1546,6 @@ def _on_stop():
     if COMFYUI_AUTOSTOP and _COMFY_PROC:
         with suppress(Exception):
             os.killpg(os.getpgid(_COMFY_PROC.pid), signal.SIGTERM)
-
 
 # ComfyUI 프락시 요청/응답 모델
 class FourcutsGenerateReq(BaseModel):
@@ -1640,3 +1660,4 @@ async def cartoon_comfyui_generate(payload: FourcutsGenerateReq):
         outputs=outputs,
         image_urls=image_urls,
     )
+
