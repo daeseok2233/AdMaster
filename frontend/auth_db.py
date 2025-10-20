@@ -10,9 +10,10 @@ Mode Selection
 --------------
 1) AUTH_DATABASE_URL 이 존재하면 우선 사용
    - "sqlite:///./path.db" → SQLite 모드
+   - "sqlite:////abs/path.db" → 절대경로 (권장)
    - "mysql://..."        → MySQL 모드 (이 파일은 mysql.connector 사용)
 2) 없으면 AUTH_USE_SQLITE=true 면 SQLite 모드
-3) 그 외는 MySQL 모드 (VM 등 MySQL 사용 환경)
+3) 그 외는 MySQL 모드
 
 Security
 --------
@@ -34,7 +35,7 @@ load_dotenv()
 # ----------------------------------------------------------------------------
 # 절대경로 기반 고정 (상대경로 함정 방지)
 #   - 이 파일(frontend/auth_db.py) 기준으로 프로젝트 루트 추정: ../
-#   - 목표 DB 파일: <repo_root>/storage/app.db
+#   - 기본 SQLite 파일: <repo_root>/storage/app.db
 # ----------------------------------------------------------------------------
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 STORAGE_DIR = os.path.join(BASE_DIR, "storage")
@@ -61,22 +62,34 @@ def _decide_mode() -> bool:
 
 _IS_SQLITE = _decide_mode()
 
-print("[AUTH MODE]", {"is_sqlite": _IS_SQLITE, "AUTH_DATABASE_URL": AUTH_DATABASE_URL or "(empty)"})
+print(
+    "[AUTH MODE]",
+    {
+        "is_sqlite": _IS_SQLITE,
+        "AUTH_DATABASE_URL": AUTH_DATABASE_URL or "(empty)",
+        "BASE_DIR": BASE_DIR,
+    },
+)
 
 
 def _resolve_sqlite_path() -> str:
     """
     AUTH_DATABASE_URL이 sqlite:///... 로 주어지면 그 경로 우선.
-    - 상대경로로 주어져도 절대경로로 보정.
+    - 상대경로면 절대경로로 보정(CWD 기준).
     - 없으면 DEFAULT_SQLITE_PATH(APP_DB_ABS) 사용.
+    - ✅ 실제로 사용할 db_path의 부모 폴더를 여기서 반드시 생성.
     """
     if AUTH_DATABASE_URL.startswith("sqlite:///"):
         path = AUTH_DATABASE_URL.replace("sqlite:///", "", 1)
         if not os.path.isabs(path):
-            # 현재 프로세스 CWD 기준 상대값 → 절대경로로 보정
             path = os.path.abspath(os.path.join(os.getcwd(), path))
-        return path
-    return DEFAULT_SQLITE_PATH
+    else:
+        path = DEFAULT_SQLITE_PATH
+
+    # 부모 폴더 생성(없으면 생성) — 경로/폴더 타이밍 문제 해결의 핵심
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    return path
 
 
 # ----------------------------------------------------------------------------
@@ -119,24 +132,41 @@ def _ensure_mysql_pool() -> None:
 def get_conn():
     """
     Yield a DB connection for the active mode.
-    - SQLite: ensures <repo>/storage exists, auto-commit on exit
+    - SQLite: ensures parent folder exists, auto-commit on exit
     - MySQL: uses pooled connections
     """
     if _IS_SQLITE:
         import sqlite3
-        os.makedirs(STORAGE_DIR, exist_ok=True)
 
-        db_path = _resolve_sqlite_path()
+        db_path = _resolve_sqlite_path()  # ✅ 항상 이걸로 경로 확정
+        # 안전을 위해 한 번 더 보장(중복 호출 무해)
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
 
-        # 디버그 로깅(반드시 회원가입/로그인 시점에 콘솔에 찍히는지 확인)
-        print("[AUTH SQLITE MODE] db_path =", db_path, "| CWD =", os.getcwd(), "| AUTH_DATABASE_URL =", AUTH_DATABASE_URL or "(empty)")
+        print(
+            "[AUTH SQLITE MODE]",
+            "db_path=",
+            db_path,
+            "| CWD=",
+            os.getcwd(),
+            "| AUTH_DATABASE_URL=",
+            AUTH_DATABASE_URL or "(empty)",
+        )
 
         conn = sqlite3.connect(db_path, check_same_thread=False)
+        # 성능/안정 관련 권장 PRAGMA (필요 없으면 주석 처리)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+        except Exception:
+            pass
+
         try:
             yield conn
         finally:
-            conn.commit()
-            conn.close()
+            try:
+                conn.commit()
+            finally:
+                conn.close()
     else:
         _ensure_mysql_pool()
         conn = _mysql_pool.get_connection()
@@ -272,7 +302,7 @@ def verify_user(username: str, password: str) -> Tuple[bool, Optional[int]]:
 
         user_id, stored = row
 
-        # mysql.connector may return VARBINARY as memoryview
+        # mysql.connector 가 VARBINARY를 memoryview 로 반환하는 경우 대비
         if isinstance(stored, memoryview):
             stored = stored.tobytes()
 
